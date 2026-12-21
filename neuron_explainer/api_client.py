@@ -16,7 +16,9 @@ def is_api_error(err: Exception) -> bool:
         response = err.response
         error_data = response.json().get("error", {})
         error_message = error_data.get("message")
-        if response.status_code in [400, 404, 415]:
+        # 401/403: bad key, or the provider refused the request (e.g. Gemini's
+        # PROHIBITED_CONTENT). Retrying cannot help.
+        if response.status_code in [400, 401, 403, 404, 415]:
             if error_data.get("type") == "idempotency_error":
                 print(
                     f"Retrying after idempotency error: {error_message} ({response.url})"
