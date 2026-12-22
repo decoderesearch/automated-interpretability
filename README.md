@@ -14,7 +14,7 @@ from neuron_explainer.explanations.jev_scorer import JevScorer, JevScoreType
 
 scorer = JevScorer()
 result = await scorer.score(
-    JevScoreType.FUZZ,  # or DETECTION, HOLISTIC
+    JevScoreType.FUZZ,  # or DETECTION, HOLISTIC, HOLISTIC_1_16
     explanation="references to dogs as pets",
     activating_records=neuron_record.most_positive_activation_records[:20],
     non_activating_records=neuron_record.random_sample[:5],
@@ -22,6 +22,11 @@ result = await scorer.score(
 )
 result.score  # 0..1: balanced accuracy (detection, fuzz) or expected rating level / 4 (holistic)
 ```
+
+For bulk scoring, use `JevScoreType.HOLISTIC_1_16`. It gives the same rating as `HOLISTIC` with about
+half the tokens: the 10 strongest distinct texts, each cropped to 49 tokens around the peak, on
+`jev-1.16.0`, with no `top_logits` request. To score an explanation of the most negative
+activations, pass records with the sign of every activation flipped.
 
 ## Code and tools
 

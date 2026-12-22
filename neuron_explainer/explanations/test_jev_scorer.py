@@ -1,5 +1,5 @@
 import asyncio
-from typing import Any
+from typing import Any, Optional
 
 from neuron_explainer.activations.activations import ActivationRecord
 from neuron_explainer.explanations.jev_scorer import (
@@ -13,9 +13,11 @@ from neuron_explainer.explanations.jev_scorer import (
     build_classification_request,
     build_holistic_request,
     build_logit_fit_request,
+    crop_to_peak,
     decode_token,
     marked_text,
     plain_text,
+    unique_crops,
 )
 from neuron_explainer.fast_dataclasses import dumps, loads
 
@@ -139,9 +141,12 @@ class FakeClient(JevClient):
         self.calls: list[dict[str, Any]] = []
 
     async def ask(
-        self, state: dict[str, Any], questions: dict[str, dict[str, Any]]
+        self,
+        state: dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        model: Optional[str] = None,
     ) -> dict[str, Any]:
-        self.calls.append({"state": state, "questions": questions})
+        self.calls.append({"state": state, "questions": questions, "model": model})
         answers: dict[str, Any] = {}
         for key, question in questions.items():
             if question["type"] == "score":
@@ -203,6 +208,54 @@ def test_scorer_holistic_end_to_end() -> None:
     assert result.level_probabilities == [0.0, 0.1, 0.2, 0.6, 0.1]
     assert result.confidence == 0.6
     assert result.example_results == [] and result.logit_fit is None
+
+
+def _long_record(name: str, peak: int, value: float) -> ActivationRecord:
+    """100 distinct tokens with one peak."""
+    return ActivationRecord(
+        tokens=[f" {name}{i}" for i in range(100)],
+        activations=[value if i == peak else 0.0 for i in range(100)],
+    )
+
+
+def test_crop_to_peak() -> None:
+    middle = _long_record("a", 50, 10.0)
+    crop = crop_to_peak(middle, 24)
+    assert crop.tokens == middle.tokens[26:75] and len(crop.tokens) == 49
+    assert crop.activations[24] == 10.0
+    first = _long_record("a", 0, 10.0)
+    assert crop_to_peak(first, 24).tokens == first.tokens[:25]
+    last = _long_record("a", 99, 10.0)
+    assert crop_to_peak(last, 24).tokens == last.tokens[75:]
+
+
+def test_unique_crops_sorts_drops_duplicates_and_zeros() -> None:
+    a = _long_record("a", 50, 10.0)
+    same_crop = ActivationRecord(
+        tokens=[" other", *a.tokens[1:]], activations=list(a.activations)
+    )
+    b, c = _long_record("b", 50, 9.0), _long_record("c", 50, 8.0)
+    crops = unique_crops([c, *ZERO_RECORDS, a, same_crop, b], 24, 2)
+    assert [r.tokens[24] for r in crops] == [" a50", " b50"]
+    assert len(unique_crops([c, *ZERO_RECORDS], 24, 10)) == 1
+
+
+def test_scorer_holistic_1_16_end_to_end() -> None:
+    client = FakeClient()
+    records = [_long_record(f"r{n}_", 50, 1.0 + n) for n in range(12)]
+    result = asyncio.run(
+        JevScorer(client=client).score(
+            JevScoreType.HOLISTIC_1_16, "dogs", records, top_logits=["Ġdog"]
+        )
+    )
+    assert result.score == 2.7 / 4
+    assert result.score_type == "holistic-1_16" and result.logit_fit is None
+    # One request, on the pinned model, with the 10 strongest texts at 49 tokens each.
+    assert len(client.calls) == 1 and client.calls[0]["model"] == "jev-1.16.0"
+    examples = client.calls[0]["state"]["examples"]
+    assert len(examples) == 10
+    assert "<< r11_50>>" in examples[0]
+    assert all(len(e.split()) == 49 for e in examples)
 
 
 def test_scorer_rejects_no_activating_records() -> None:

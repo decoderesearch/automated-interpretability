@@ -4,15 +4,21 @@ Jev answers typed questions about a JSON `state` with calibrated probabilities i
 generated text, and evaluates every question in one request. One explanation costs one request
 (plus one small request for the optional logit fit).
 
-Three score types share this module:
+Four score types share this module:
 
 - detection: one yes/no question per example on the plain text. Score = balanced accuracy.
 - fuzz: the same, but the tokens the feature fires on are wrapped in << >>. Score = balanced
   accuracy. Catches explanations that are true of any text ("the word 'the'").
 - holistic: one 5-level rating of the explanation against the top examples. Score = Jev's
   probability-weighted level / 4, so it is continuous in [0, 1].
+- holistic-1_16: the same rating with about half the tokens, for bulk scoring. It shows the 10
+  strongest distinct texts, each cropped to the peak token and up to 24 tokens on each side, and
+  always runs on jev-1.16.0. Same as Neuronpedia's jev_score-1_16.
 
-All three can also ask whether the feature's top output logits fit the explanation. That answer
+To score an explanation of a neuron's most negative activations, pass records with the sign of
+every activation flipped.
+
+The first three can also ask whether the feature's top output logits fit the explanation. That answer
 is stored as `logit_fit` and never enters `score`: for many features the top logits are byte-pair
 fragments, and folding that in penalizes a correct explanation.
 
@@ -45,6 +51,7 @@ from neuron_explainer.fast_dataclasses import FastDataclass, register_dataclass
 
 JEV_API_URL = "https://api.typesafe.ai/v1/systemone"
 JEV_MODEL = "jev-latest"
+JEV_1_16_MODEL = "jev-1.16.0"
 API_KEY_ENV_VAR = "TYPESAFE_API_KEY"
 REQUEST_TIMEOUT_SECONDS = 30
 
@@ -53,6 +60,8 @@ REQUEST_TIMEOUT_SECONDS = 30
 FUZZ_MARK_MIN = 3
 NOUL_THRESHOLD = 0.5
 HOLISTIC_MAX_EXAMPLES = 12
+HOLISTIC_1_16_MAX_EXAMPLES = 10
+HOLISTIC_1_16_TOKENS_AROUND_PEAK = 24
 MAX_TOP_LOGITS = 10
 
 JEV_SCORE_LEVELS = [
@@ -195,6 +204,7 @@ class JevScoreType(str, Enum):
     DETECTION = "detection"
     FUZZ = "fuzz"
     HOLISTIC = "holistic"
+    HOLISTIC_1_16 = "holistic-1_16"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -276,6 +286,32 @@ def marked_text(
     return "".join(parts).replace("\n", " ")
 
 
+def crop_to_peak(record: ActivationRecord, radius: int) -> ActivationRecord:
+    """Keep the strongest token and up to `radius` tokens on each side of it."""
+    peak = record.activations.index(max(record.activations))
+    start, end = max(0, peak - radius), peak + radius + 1
+    return ActivationRecord(
+        tokens=record.tokens[start:end], activations=record.activations[start:end]
+    )
+
+
+def unique_crops(
+    records: Sequence[ActivationRecord], radius: int, count: int
+) -> list[ActivationRecord]:
+    """Crop the strongest records to their peak and keep the first `count` distinct texts.
+
+    Texts are compared after cropping, because different texts can share the words around the peak.
+    Records that never activate are dropped.
+    """
+    active = [r for r in records if max([0.0, *r.activations]) > 0]
+    active.sort(key=lambda r: -max(r.activations))
+    by_text: dict[str, ActivationRecord] = {}
+    for record in active:
+        crop = crop_to_peak(record, radius)
+        by_text.setdefault("".join(crop.tokens), crop)
+    return list(by_text.values())[:count]
+
+
 def balanced_accuracy(predictions: Sequence[bool], truths: Sequence[bool]) -> float:
     """Mean of the true-positive rate and the true-negative rate, in [0, 1]. Chance is 0.5."""
     pos = sum(1 for t in truths if t)
@@ -330,10 +366,20 @@ class JevClient:
 
     @exponential_backoff(retry_on=_is_retryable)
     async def ask(
-        self, state: dict[str, Any], questions: dict[str, dict[str, Any]]
+        self,
+        state: dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        model: Optional[str] = None,
     ) -> dict[str, Any]:
-        """POST one state and its questions; return the parsed response (`answers`, `usage`)."""
-        body = {"state": state, "model": self.model, "questions": questions}
+        """POST one state and its questions; return the parsed response (`answers`, `usage`).
+
+        `model` overrides the client's model for this request.
+        """
+        body = {
+            "state": state,
+            "model": model or self.model,
+            "questions": questions,
+        }
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -523,9 +569,14 @@ class JevScorer:
         non_activating_records: Sequence[ActivationRecord] = (),
         top_logits: Optional[Sequence[str]] = None,
     ) -> JevScoredExplanation:
-        """Score one explanation. `top_logits`, when given, adds the `logit_fit` side signal."""
+        """Score one explanation. `top_logits`, when given, adds the `logit_fit` side signal.
+
+        HOLISTIC_1_16 ignores `top_logits`, to save the second request.
+        """
         if not activating_records:
             raise ValueError("Jev scoring needs at least one activating record.")
+        if score_type == JevScoreType.HOLISTIC_1_16:
+            return await self._score_holistic_1_16(explanation, activating_records)
         if score_type == JevScoreType.HOLISTIC:
             result = await self._score_holistic(explanation, activating_records)
         else:
@@ -588,6 +639,35 @@ class JevScorer:
             explanation, activating_records, self.holistic_max_examples, self.mark_min
         )
         response = await self.client.ask(state, questions)
+        return self._holistic_result(
+            JevScoreType.HOLISTIC, explanation, response, self.client.model
+        )
+
+    async def _score_holistic_1_16(
+        self, explanation: str, activating_records: Sequence[ActivationRecord]
+    ) -> JevScoredExplanation:
+        crops = unique_crops(
+            activating_records,
+            HOLISTIC_1_16_TOKENS_AROUND_PEAK,
+            HOLISTIC_1_16_MAX_EXAMPLES,
+        )
+        if not crops:
+            raise ValueError("Jev scoring needs at least one record that activates.")
+        state, questions = build_holistic_request(
+            explanation, crops, HOLISTIC_1_16_MAX_EXAMPLES, self.mark_min
+        )
+        response = await self.client.ask(state, questions, model=JEV_1_16_MODEL)
+        return self._holistic_result(
+            JevScoreType.HOLISTIC_1_16, explanation, response, JEV_1_16_MODEL
+        )
+
+    def _holistic_result(
+        self,
+        score_type: JevScoreType,
+        explanation: str,
+        response: dict[str, Any],
+        model: str,
+    ) -> JevScoredExplanation:
         answer = response["answers"]["rating"]
         # `score` is the probability-weighted level (e.g. 2.39), not an index.
         expected_level = float(answer["score"])
@@ -598,9 +678,9 @@ class JevScorer:
         ]
         return JevScoredExplanation(
             explanation=explanation,
-            score_type=JevScoreType.HOLISTIC.value,
+            score_type=score_type.value,
             score=expected_level / (len(JEV_SCORE_LEVELS) - 1),
-            model=response.get("model", self.client.model),
+            model=response.get("model", model),
             input_tokens=int(response.get("usage", {}).get("input_tokens", 0)),
             expected_level=expected_level,
             top_level=max(
